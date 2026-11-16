@@ -155,9 +155,12 @@ internal sealed class DirectiveCssTaggerProvider : IViewTaggerProvider
             int end = span.End.Position;
 
             // Use the cache for _tailwindSettings here instead of fetching new since it _could_ be expensive
-            var version = ThreadHelper.JoinableTaskFactory.Run(async () =>
-                await _directoryVersionFinder.GetTailwindVersionAsync(_file, _tailwindSettings)
-            );
+            // Also, default to latest, since getting the actual version could cause a UI hang and most users are using V4+ now anyway
+            var version =
+                _directoryVersionFinder.GetCachedTailwindVersionAndPopulateInBackground(
+                    _file,
+                    _tailwindSettings
+                ) ?? TailwindVersion.LATEST;
 
             while (position < end)
             {

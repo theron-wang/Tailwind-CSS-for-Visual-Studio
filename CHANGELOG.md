@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.15.2 (November 15th, 2026)
+
+- Fix a UI hang when opening CSS files
+
 ## 1.15.1 (October 31st, 2026)
 
 - Fix unreliable configuration loading on startup ([#168](https://github.com/theron-wang/Tailwind-CSS-for-Visual-Studio/issues/168))
