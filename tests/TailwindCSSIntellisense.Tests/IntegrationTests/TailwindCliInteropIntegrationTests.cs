@@ -93,6 +93,55 @@ public class TailwindCliInteropIntegrationTests
         Assert.True(process.HasExited);
     }
 
+    [Theory]
+    [InlineData("output", false)]
+    [InlineData("output", true)]
+    [InlineData("retry", false)]
+    [InlineData("retry", true)]
+    [InlineData("message", false)]
+    [InlineData("message", true)]
+    public async Task CallbackFailure_DoesNotEscapeAndContinuesReading(string callback, bool stderr)
+    {
+        var interop = new TestInterop();
+        var failures = 0;
+        void Fail()
+        {
+            Interlocked.Increment(ref failures);
+            throw new InvalidOperationException("Test callback failure");
+        }
+
+        interop.OnOutput = line =>
+        {
+            if (callback == "output" && line == "PSSecurityException")
+            {
+                Fail();
+            }
+        };
+        interop.OnMessage = () =>
+        {
+            if (callback == "message")
+            {
+                Fail();
+            }
+        };
+        var redirect = stderr ? ">&2" : "";
+        using var process = interop.StartShell(
+            $"/d /q /c \"echo PSSecurityException{redirect}&echo after-failure{redirect}\"",
+            retry: () =>
+            {
+                if (callback == "retry")
+                {
+                    Fail();
+                }
+            }
+        );
+
+        await WaitForOutputAsync(process);
+
+        Assert.Equal(1, Volatile.Read(ref failures));
+        Assert.Contains("after-failure", interop.Output);
+    }
+
     private static async Task WaitForOutputAsync(Process process)
     {
         try
@@ -114,6 +163,8 @@ public class TailwindCliInteropIntegrationTests
     {
         public ConcurrentQueue<string> Output { get; } = new();
         public ConcurrentQueue<string> Messages { get; } = new();
+        public Action<string>? OnOutput { get; set; }
+        public Action? OnMessage { get; set; }
 
         public TestInterop()
         {
@@ -144,9 +195,16 @@ public class TailwindCliInteropIntegrationTests
 
         public void Stop(Process process) => StopProcess(process);
 
-        protected override void OutputDataReceived(object sender, string data) =>
+        protected override void OutputDataReceived(object sender, string data)
+        {
+            OnOutput?.Invoke(data);
             Output.Enqueue(data);
+        }
 
-        protected override void OnCliMessage(string message) => Messages.Enqueue(message);
+        protected override void OnCliMessage(string message)
+        {
+            OnMessage?.Invoke();
+            Messages.Enqueue(message);
+        }
     }
 }
