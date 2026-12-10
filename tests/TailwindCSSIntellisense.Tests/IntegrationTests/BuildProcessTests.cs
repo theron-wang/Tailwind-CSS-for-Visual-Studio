@@ -247,11 +247,24 @@ public class BuildProcessTests
         Assert.False(fixture.Service.AreProcessesActive());
     }
 
-    private static Dictionary<string, Process> Processes(TailwindBuildProcess service) =>
-        (Dictionary<string, Process>)
-            typeof(TailwindBuildProcess)
-                .GetField("_outputFileToProcesses", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .GetValue(service)!;
+    private static Dictionary<string, Process> Processes(TailwindBuildProcess service)
+    {
+        var dictionaryLock = typeof(TailwindBuildProcess)
+            .GetField("_dictionaryLock", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(service)!;
+        lock (dictionaryLock)
+        {
+            var processes =
+                (Dictionary<string, Process>)
+                    typeof(TailwindBuildProcess)
+                        .GetField(
+                            "_outputFileToProcesses",
+                            BindingFlags.Instance | BindingFlags.NonPublic
+                        )!
+                        .GetValue(service)!;
+            return new Dictionary<string, Process>(processes);
+        }
+    }
 
     private static Process? Secondary(TailwindBuildProcess service) =>
         (Process?)

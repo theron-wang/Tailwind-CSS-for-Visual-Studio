@@ -1,4 +1,5 @@
 ﻿using System;
+using System.ComponentModel;
 using System.ComponentModel.Composition;
 using System.Diagnostics;
 using System.IO;
@@ -84,7 +85,7 @@ internal abstract class TailwindCliInterop : IDisposable
         {
             return process != null && !process.HasExited;
         }
-        catch (InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidOperationException || ex is Win32Exception)
         {
             // The process may have already been disposed by its exit handler.
             return false;
@@ -204,23 +205,40 @@ internal abstract class TailwindCliInterop : IDisposable
                 return;
             }
 
-            if (
-                e.Data.Contains("PSSecurityException")
-                && !unrestricted
-                && Interlocked.Exchange(ref retried, 1) == 0
-            )
+            try
             {
-                if (Interlocked.Exchange(ref _encounteredSecurityError, 1) == 0)
+                if (
+                    e.Data.Contains("PSSecurityException")
+                    && !unrestricted
+                    && Interlocked.Exchange(ref retried, 1) == 0
+                )
                 {
-                    OnCliMessage(
-                        "Tailwind CSS: Encountered a PSSecurityException, trying again with -ExecutionPolicy Unrestricted: see https://github.com/theron-wang/Tailwind-CSS-for-Visual-Studio/issues/120"
-                    );
+                    if (Interlocked.Exchange(ref _encounteredSecurityError, 1) == 0)
+                    {
+                        OnCliMessage(
+                            "Tailwind CSS: Encountered a PSSecurityException, trying again with -ExecutionPolicy Unrestricted: see https://github.com/theron-wang/Tailwind-CSS-for-Visual-Studio/issues/120"
+                        );
+                    }
+
+                    retryProcess?.Invoke();
                 }
 
-                retryProcess?.Invoke();
+                OutputDataReceived(sender, e.Data);
             }
-
-            OutputDataReceived(sender, e.Data);
+            catch (Exception ex)
+            {
+                // Process raises these events on a reader thread. An exception
+                // escaping this boundary can terminate Visual Studio.
+                try
+                {
+                    ex.Log();
+                }
+                catch (Exception)
+                {
+                    // Logging may be unavailable during shutdown. Do not let
+                    // a logging failure escape the process callback either.
+                }
+            }
         }
 
         // Subscribe before reading so fast commands cannot lose their first output.

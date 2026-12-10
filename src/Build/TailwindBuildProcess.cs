@@ -56,6 +56,11 @@ internal class TailwindBuildProcess : TailwindCliInterop
 
     private bool _startingBuilds;
     private readonly SemaphoreSlim _buildGate = new(1, 1);
+
+    // Acquire the async build gate before this lock when both are needed.
+    // Only inspect/update dictionaries or copy snapshots while holding this lock;
+    // never await, invoke callbacks, or perform process/UI work inside it.
+    private readonly object _dictionaryLock = new();
     private bool _disposed;
     private Process[] _processSnapshot = [];
     private readonly ConditionalWeakTable<Process, BuildOutputContext> _outputContexts = new();
@@ -161,13 +166,33 @@ internal class TailwindBuildProcess : TailwindCliInterop
         {
             // Menu status queries are synchronous: publish a snapshot rather than
             // making the UI thread wait on a build that may itself need the UI thread.
-            Volatile.Write(
-                ref _processSnapshot,
-                _outputFileToProcesses
-                    .Values.Concat(_secondaryProcess is null ? [] : new[] { _secondaryProcess })
-                    .ToArray()
-            );
-            _buildGate.Release();
+            try
+            {
+                Volatile.Write(ref _processSnapshot, GetTrackedProcessesSnapshot());
+            }
+            finally
+            {
+                _buildGate.Release();
+            }
+        }
+    }
+
+    private Process[] GetTrackedProcessesSnapshot()
+    {
+        lock (_dictionaryLock)
+        {
+            return _outputFileToProcesses
+                .Values.Concat(_secondaryProcess is null ? [] : new[] { _secondaryProcess })
+                .ToArray();
+        }
+    }
+
+    private void TrackProcess(string output, Process process, bool minify)
+    {
+        lock (_dictionaryLock)
+        {
+            _outputFileToProcesses[output] = process;
+            _processToIsMinify[process] = minify;
         }
     }
 
@@ -235,7 +260,10 @@ internal class TailwindBuildProcess : TailwindCliInterop
         {
             // Keys are configuration files, not package.json paths. Also discard
             // cached misses so adding the configured script takes effect on save.
-            _configsToPackageJsons.Clear();
+            lock (_dictionaryLock)
+            {
+                _configsToPackageJsons.Clear();
+            }
 
             if (AreProcessesActive())
             {
@@ -295,9 +323,14 @@ internal class TailwindBuildProcess : TailwindCliInterop
 
     private async Task BuildAllCoreAsync(BuildBehavior buildBehavior)
     {
+        KeyValuePair<string, BuildSettings>[] buildFiles;
+        lock (_dictionaryLock)
+        {
+            buildFiles = _inputFileToBuildInfo.ToArray();
+        }
         if (
             _settings.ConfigurationFiles.Count == 0
-            || _inputFileToBuildInfo.Count == 0
+            || buildFiles.Length == 0
             || _settings.BuildType == BuildProcessOptions.None
         )
         {
@@ -308,7 +341,7 @@ internal class TailwindBuildProcess : TailwindCliInterop
 
         try
         {
-            foreach (var pair in _inputFileToBuildInfo)
+            foreach (var pair in buildFiles)
             {
                 await BuildOneAsync(
                     pair.Key,
@@ -355,16 +388,24 @@ internal class TailwindBuildProcess : TailwindCliInterop
             return;
         }
 
-        bool hasScript;
-        if (!_configsToPackageJsons.TryGetValue(config.FilePath, out var script))
+        (bool exists, string? path) script;
+        bool cached;
+        lock (_dictionaryLock)
+        {
+            cached = _configsToPackageJsons.TryGetValue(config.FilePath, out script);
+        }
+        if (!cached)
         {
             script = await PackageJsonReader.ScriptExistsAsync(
                 config.FilePath,
                 _settings.BuildScript
             );
-            _configsToPackageJsons[config.FilePath] = script;
+            lock (_dictionaryLock)
+            {
+                _configsToPackageJsons[config.FilePath] = script;
+            }
         }
-        hasScript = script.exists;
+        var hasScript = script.exists;
         var packageJsonPath = script.path;
 
         var needOtherProcess =
@@ -378,6 +419,14 @@ internal class TailwindBuildProcess : TailwindCliInterop
         var outputFile = PathHelpers.GetRelativePath(output, dir)!;
         var configFile = Path.GetFileName(config.FilePath);
 
+        Process? process;
+        Process[] processes;
+        lock (_dictionaryLock)
+        {
+            _outputFileToProcesses.TryGetValue(output, out process);
+            processes = _outputFileToProcesses.Values.ToArray();
+        }
+
         if (_settings.BuildType == BuildProcessOptions.OnSave)
         {
             // Are all default processes active?
@@ -388,10 +437,7 @@ internal class TailwindBuildProcess : TailwindCliInterop
                     $"npm run {_settings.BuildScript}"
                 );
             }
-            else if (
-                _outputFileToProcesses.TryGetValue(output, out var process)
-                && IsProcessActive(process)
-            )
+            else if (process is not null && IsProcessActive(process))
             {
                 if (
                     !_settings.OverrideBuild
@@ -421,14 +467,17 @@ internal class TailwindBuildProcess : TailwindCliInterop
             }
             else
             {
-                if (_outputFileToProcesses.Count == 0)
+                if (processes.Length == 0)
                 {
                     await WriteToBuildPaneAsync("Tailwind CSS: Build started...");
                 }
                 else if (process is not null && !IsProcessActive(process))
                 {
-                    _outputFileToProcesses.Remove(output);
-                    _processToIsMinify.Remove(process);
+                    lock (_dictionaryLock)
+                    {
+                        _outputFileToProcesses.Remove(output);
+                        _processToIsMinify.Remove(process);
+                    }
                 }
 
                 if (
@@ -438,8 +487,7 @@ internal class TailwindBuildProcess : TailwindCliInterop
                 )
                 {
                     process = CreateAndStartProcess(GetProcessStartInfo(dir));
-                    _outputFileToProcesses[output] = process;
-                    _processToIsMinify[process] = minify;
+                    TrackProcess(output, process, minify);
 
                     if (config.Version == TailwindVersion.V3)
                     {
@@ -460,8 +508,6 @@ internal class TailwindBuildProcess : TailwindCliInterop
                         );
                     }
 
-                    _outputFileToProcesses[output] = process;
-                    _processToIsMinify[process] = minify;
                     PostSetupProcess(
                         process,
                         () => QueueBuildRestart(process, input, output, minify)
@@ -527,13 +573,13 @@ internal class TailwindBuildProcess : TailwindCliInterop
             #region Default process
 
             if (
-                _outputFileToProcesses.Count == 0
-                || !_outputFileToProcesses.ContainsKey(output)
+                processes.Length == 0
+                || process is null
                 || _startingBuilds
-                || !_outputFileToProcesses.Values.All(IsProcessActive)
+                || !processes.All(IsProcessActive)
             )
             {
-                if (_outputFileToProcesses.Count == 0)
+                if (processes.Length == 0)
                 {
                     await WriteToBuildPaneAsync("Tailwind CSS: Build started...");
                 }
@@ -544,10 +590,7 @@ internal class TailwindBuildProcess : TailwindCliInterop
                     || string.IsNullOrWhiteSpace(_settings.BuildScript)
                 )
                 {
-                    if (
-                        !_outputFileToProcesses.TryGetValue(output, out var process)
-                        || !IsProcessActive(process)
-                    )
+                    if (process is null || !IsProcessActive(process))
                     {
                         var watch =
                             _settings.BuildType == BuildProcessOptions.Default
@@ -567,8 +610,7 @@ internal class TailwindBuildProcess : TailwindCliInterop
                             $"Build started in {processInfo.WorkingDirectory}: `{(watch ? "powershell" : "cmd")} {processInfo.Arguments}`"
                         );
 
-                        _outputFileToProcesses[output] = process;
-                        _processToIsMinify[process] = minify;
+                        TrackProcess(output, process, minify);
                         PostSetupProcess(
                             process,
                             () => QueueBuildRestart(process, input, output, minify)
@@ -633,10 +675,7 @@ internal class TailwindBuildProcess : TailwindCliInterop
 
     private async Task EndAllProcessesCoreAsync()
     {
-        var processes = _outputFileToProcesses
-            .Values.Concat(_secondaryProcess is null ? [] : new[] { _secondaryProcess })
-            .Distinct()
-            .ToArray();
+        var processes = GetTrackedProcessesSnapshot().Distinct().ToArray();
 
         foreach (var process in processes)
         {
@@ -674,24 +713,27 @@ internal class TailwindBuildProcess : TailwindCliInterop
 
     private bool RemoveTrackedProcess(Process process)
     {
-        var removed = false;
-        if (ReferenceEquals(_secondaryProcess, process))
+        lock (_dictionaryLock)
         {
-            _secondaryProcess = null;
-            removed = true;
+            var removed = false;
+            if (ReferenceEquals(_secondaryProcess, process))
+            {
+                _secondaryProcess = null;
+                removed = true;
+            }
+            foreach (
+                var key in _outputFileToProcesses
+                    .Where(p => ReferenceEquals(p.Value, process))
+                    .Select(p => p.Key)
+                    .ToArray()
+            )
+            {
+                _outputFileToProcesses.Remove(key);
+                removed = true;
+            }
+            _processToIsMinify.Remove(process);
+            return removed;
         }
-        foreach (
-            var key in _outputFileToProcesses
-                .Where(p => ReferenceEquals(p.Value, process))
-                .Select(p => p.Key)
-                .ToArray()
-        )
-        {
-            _outputFileToProcesses.Remove(key);
-            removed = true;
-        }
-        _processToIsMinify.Remove(process);
-        return removed;
     }
 
     /// <summary>
@@ -701,7 +743,10 @@ internal class TailwindBuildProcess : TailwindCliInterop
     /// <returns>A task that completes when build file discovery and mapping updates are finished.</returns>
     private async Task SetFilePathsAsync(TailwindSettings settings)
     {
-        _configsToPackageJsons.Clear();
+        lock (_dictionaryLock)
+        {
+            _configsToPackageJsons.Clear();
+        }
 
         var buildFiles = settings.BuildFiles.ToList();
 
@@ -744,15 +789,20 @@ internal class TailwindBuildProcess : TailwindCliInterop
                 };
             });
 
-        _inputFileToBuildInfo = [];
+        var inputFileToBuildInfo = new Dictionary<string, BuildSettings>();
 
         foreach (var pair in buildFilesFiltered)
         {
-            _inputFileToBuildInfo[pair.Input] = new()
+            inputFileToBuildInfo[pair.Input] = new()
             {
                 Behavior = pair.Behavior,
                 Output = pair.Output,
             };
+        }
+
+        lock (_dictionaryLock)
+        {
+            _inputFileToBuildInfo = inputFileToBuildInfo;
         }
 
         await EndAllProcessesCoreAsync();
@@ -807,12 +857,15 @@ internal class TailwindBuildProcess : TailwindCliInterop
         {
             // Exit and output callbacks from a replaced/stopped process must not
             // stop its replacement or bring a deliberately stopped build back.
-            if (
-                !_outputFileToProcesses.TryGetValue(output, out var current)
-                || !ReferenceEquals(current, process)
-            )
+            lock (_dictionaryLock)
             {
-                return;
+                if (
+                    !_outputFileToProcesses.TryGetValue(output, out var current)
+                    || !ReferenceEquals(current, process)
+                )
+                {
+                    return;
+                }
             }
             await EndProcessCoreAsync(process);
             await BuildOneAsync(input, output, minify);
@@ -880,18 +933,20 @@ internal class TailwindBuildProcess : TailwindCliInterop
                 var restarting = false;
                 await WithBuildGateAsync(() =>
                 {
-                    var output = _outputFileToProcesses
-                        .FirstOrDefault(p => ReferenceEquals(p.Value, sender))
-                        .Key;
-                    var pair = _inputFileToBuildInfo.FirstOrDefault(p => p.Value.Output == output);
+                    KeyValuePair<string, BuildSettings> pair;
+                    bool minify;
+                    lock (_dictionaryLock)
+                    {
+                        var output = _outputFileToProcesses
+                            .FirstOrDefault(p => ReferenceEquals(p.Value, sender))
+                            .Key;
+                        pair = _inputFileToBuildInfo.FirstOrDefault(p => p.Value.Output == output);
+                        minify =
+                            _processToIsMinify.TryGetValue(sender, out var isMinify) && isMinify;
+                    }
                     if (pair.Value is not null)
                     {
-                        QueueBuildRestart(
-                            sender,
-                            pair.Key,
-                            pair.Value.Output,
-                            _processToIsMinify.TryGetValue(sender, out var minify) && minify
-                        );
+                        QueueBuildRestart(sender, pair.Key, pair.Value.Output, minify);
                         restarting = true;
                     }
                     return Task.CompletedTask;
@@ -1018,7 +1073,11 @@ internal class TailwindBuildProcess : TailwindCliInterop
     /// <param name="startInfo">The npm script shell launch settings.</param>
     private void CreateAndSetAndStartSecondaryProcess(ProcessStartInfo startInfo)
     {
-        _secondaryProcess = CreateAndStartProcess(startInfo, isSecondary: true);
+        var process = CreateAndStartProcess(startInfo, isSecondary: true);
+        lock (_dictionaryLock)
+        {
+            _secondaryProcess = process;
+        }
     }
 
     /// <summary>
@@ -1057,9 +1116,12 @@ internal class TailwindBuildProcess : TailwindCliInterop
         // Wait for startup/PostSetupProcess to finish before draining the readers.
         await WithBuildGateAsync(() =>
         {
-            tracked =
-                ReferenceEquals(process, _secondaryProcess)
-                || _outputFileToProcesses.ContainsValue(process);
+            lock (_dictionaryLock)
+            {
+                tracked =
+                    ReferenceEquals(process, _secondaryProcess)
+                    || _outputFileToProcesses.ContainsValue(process);
+            }
             return Task.CompletedTask;
         });
         if (!tracked)
@@ -1082,8 +1144,13 @@ internal class TailwindBuildProcess : TailwindCliInterop
                 return;
             }
             process.Dispose();
+            int remaining;
+            lock (_dictionaryLock)
+            {
+                remaining = _outputFileToProcesses.Count;
+            }
             await WriteToBuildPaneAsync(
-                $"Tailwind CSS: Build stopped ({_outputFileToProcesses.Count} processes left)"
+                $"Tailwind CSS: Build stopped ({remaining} processes left)"
             );
         });
     }

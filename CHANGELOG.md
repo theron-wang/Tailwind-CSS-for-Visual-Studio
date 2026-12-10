@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.15.3 (December 9th, 2026)
+
+- Add defensive measures against race-related crashes in Tailwind build processes ([#170](https://github.com/theron-wang/Tailwind-CSS-for-Visual-Studio/issues/170))
+
 ## 1.15.2 (November 15th, 2026)
 
 - Fix a UI hang when opening CSS files
